@@ -57,29 +57,24 @@ class ALADWebSocketManager(private val client: OkHttpClient) {
                     if (json.has("serverContent") || json.has("server_content")) {
                         val serverContent = json.optJSONObject("serverContent") ?: json.optJSONObject("server_content")
                         if (serverContent != null) {
-                            // 1. Output transcription: translated text for live subtitles
                             val outputTranscription = serverContent.optJSONObject("outputTranscription")
                                 ?: serverContent.optJSONObject("output_transcription")
                             if (outputTranscription != null) {
                                 val translatedText = outputTranscription.optString("text", "")
                                 if (translatedText.isNotEmpty()) {
-                                    Log.d(TAG, "Live subtitle output: $translatedText")
                                     onTextMessageReceived?.invoke(translatedText)
                                 }
                             }
 
-                            // 2. Input transcription: source speech transcript
                             val inputTranscription = serverContent.optJSONObject("inputTranscription")
                                 ?: serverContent.optJSONObject("input_transcription")
                             if (inputTranscription != null) {
                                 val sourceText = inputTranscription.optString("text", "")
                                 if (sourceText.isNotEmpty()) {
-                                    Log.d(TAG, "Source speech input: $sourceText")
                                     onSourceTextReceived?.invoke(sourceText)
                                 }
                             }
 
-                            // 3. Model turn parts: audio PCM chunks & optional text parts
                             val modelTurn = serverContent.optJSONObject("modelTurn") ?: serverContent.optJSONObject("model_turn")
                             val parts = modelTurn?.optJSONArray("parts")
                             if (parts != null) {
@@ -89,7 +84,6 @@ class ALADWebSocketManager(private val client: OkHttpClient) {
                                     if (part.has("text")) {
                                         val textDelta = part.optString("text", "")
                                         if (textDelta.isNotEmpty()) {
-                                            Log.d(TAG, "Part text: $textDelta")
                                             onTextMessageReceived?.invoke(textDelta)
                                         }
                                     }
@@ -103,11 +97,9 @@ class ALADWebSocketManager(private val client: OkHttpClient) {
                                 }
                             }
 
-                            // 4. Check for turn completion
                             val turnComplete = serverContent.optBoolean("turnComplete", false)
                                 || serverContent.optBoolean("turn_complete", false)
                             if (turnComplete) {
-                                Log.d(TAG, "Turn complete from Gemini Live API")
                                 onTurnComplete?.invoke()
                             }
                         }
@@ -129,14 +121,12 @@ class ALADWebSocketManager(private val client: OkHttpClient) {
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 if (webSocket !== this@ALADWebSocketManager.webSocket) return
-                val text = bytes.utf8()
-                onMessage(webSocket, text)
+                onMessage(webSocket, bytes.utf8())
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 if (webSocket !== this@ALADWebSocketManager.webSocket) return
                 isSetupComplete = false
-                Log.d(TAG, "Closing: $code $reason")
                 onStatusChanged?.invoke("Disconnected: $reason")
             }
 
@@ -155,6 +145,13 @@ class ALADWebSocketManager(private val client: OkHttpClient) {
         val dialectInstruction = com.alad.app.presentation.main.supportedDialects[targetLangCode]
             ?.find { it.code.equals(targetDialect, ignoreCase = true) }
             ?.promptInstruction ?: if (targetDialect.isNotEmpty()) "Speak and translate in $targetDialect dialect" else ""
+
+        val basePrompt = "You are a real-time simultaneous interpreter. Translate and dub immediately in short, natural phrases without waiting for long pauses or full paragraphs."
+        val fullInstruction = if (dialectInstruction.isNotEmpty()) {
+            "$basePrompt $dialectInstruction."
+        } else {
+            basePrompt
+        }
 
         val setupPayload = JSONObject().apply {
             put("setup", JSONObject().apply {
@@ -176,15 +173,22 @@ class ALADWebSocketManager(private val client: OkHttpClient) {
                     })
                 })
 
-                if (dialectInstruction.isNotEmpty()) {
-                    put("systemInstruction", JSONObject().apply {
-                        put("parts", JSONArray().put(JSONObject().apply {
-                            put("text", "You are an expert real-time AI live audio dubber. $dialectInstruction. Maintain natural pacing and high clarity.")
-                        }))
+                put("realtimeInputConfig", JSONObject().apply {
+                    put("automaticActivityDetection", JSONObject().apply {
+                        put("disabled", false)
+                        put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                        put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                        put("prefixPaddingMs", 100)
+                        put("silenceDurationMs", 350)
                     })
-                }
+                })
 
-                // Direct children of BidiGenerateContentSetup according to Google Gemini Live API specification
+                put("systemInstruction", JSONObject().apply {
+                    put("parts", JSONArray().put(JSONObject().apply {
+                        put("text", fullInstruction)
+                    }))
+                })
+
                 put("inputAudioTranscription", JSONObject())
                 put("outputAudioTranscription", JSONObject())
                 put("sessionResumption", JSONObject().apply {
